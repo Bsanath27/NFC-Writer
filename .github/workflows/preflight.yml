@@ -1,0 +1,83 @@
+name: Release Preflight
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: Release Compliance Checks
+    runs-on: macos-14
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install MuonTickets dependency
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+
+      - name: Validate ticket board
+        run: python3 muontickets/mt.py validate
+
+      - name: Check privacy manifest presence and validity
+        run: |
+          set -euo pipefail
+          manifest="NFC Writer/PrivacyInfo.xcprivacy"
+          if [[ ! -s "$manifest" ]]; then
+            echo "Missing or empty privacy manifest: $manifest" >&2
+            exit 1
+          fi
+          plutil -lint "$manifest"
+
+      - name: Check App Icon asset presence
+        run: |
+          set -euo pipefail
+          icon_dir="NFC Writer/Assets.xcassets/AppIcon.appiconset"
+          contents="$icon_dir/Contents.json"
+          if [[ ! -s "$contents" ]]; then
+            echo "Missing or empty app icon catalog manifest: $contents" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          icon_dir = Path("NFC Writer/Assets.xcassets/AppIcon.appiconset")
+          contents = icon_dir / "Contents.json"
+
+          data = json.loads(contents.read_text(encoding="utf-8"))
+          images = data.get("images", [])
+          if not images:
+              raise SystemExit("No image entries found in AppIcon Contents.json")
+
+          referenced = [entry.get("filename") for entry in images if entry.get("filename")]
+          if not referenced:
+              raise SystemExit("AppIcon Contents.json has no filename references")
+
+          missing = [name for name in referenced if not (icon_dir / name).is_file()]
+          if missing:
+              raise SystemExit(f"Missing AppIcon image files: {', '.join(missing)}")
+
+          print(f"Verified {len(referenced)} AppIcon image file(s).")
+          PY
+
+      - name: Project sanity commands
+        run: |
+          set -euo pipefail
+          plutil -lint "NFC Writer/Info.plist"
+          xcodebuild -list -project "NFC Writer.xcodeproj"
